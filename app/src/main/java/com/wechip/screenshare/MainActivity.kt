@@ -56,9 +56,11 @@ class MainActivity : AppCompatActivity(), ShareStateBus.Listener {
     ) { _ -> }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installCrashRecorder()
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        showLastCrashIfAny()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -96,6 +98,27 @@ class MainActivity : AppCompatActivity(), ShareStateBus.Listener {
         }
 
         handleDeepLink(intent)
+    }
+
+    private fun installCrashRecorder() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val trace = android.util.Log.getStackTraceString(throwable).take(1500)
+                getSharedPreferences("wechip_crash", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("last_trace", "${thread.name}: $trace")
+                    .commit()
+            } catch (_: Throwable) {}
+            prev?.uncaughtException(thread, throwable)
+        }
+    }
+
+    private fun showLastCrashIfAny() {
+        val prefs = getSharedPreferences("wechip_crash", Context.MODE_PRIVATE)
+        val trace = prefs.getString("last_trace", null) ?: return
+        binding.tvLog.text = "Log crash terakhir:\n$trace"
+        prefs.edit().remove("last_trace").apply()
     }
 
     override fun onNewIntent(intent: Intent) {

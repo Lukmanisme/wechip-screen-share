@@ -31,7 +31,6 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
@@ -114,23 +113,29 @@ class ScreenShareService : Service() {
     @Volatile
     private var encoding = false
     private var encoderThread: Thread? = null
+    private var activeMaxDim = 1280.0
     private var currentEncW = 0
     private var currentEncH = 0
     private var displayListenerRegistered = false
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val resizeRunnable = Runnable {
+        if (mediaProjection == null || webSocket == null) return@Runnable
+        val (sw, sh) = getPhysicalScreenSize()
+        val (newW, newH) = computeEncoderSize(sw, sh, activeMaxDim)
+        if (newW != currentEncW || newH != currentEncH) {
+            sendHello(webSocket, sw, sh)
+            startOrResizeEncoder(sw, sh)
+        }
+    }
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
         override fun onDisplayRemoved(displayId: Int) = Unit
         override fun onDisplayChanged(displayId: Int) {
             if (displayId != Display.DEFAULT_DISPLAY || mediaProjection == null || webSocket == null) return
-            val (sw, sh) = getPhysicalScreenSize()
-            val (newW, newH) = computeEncoderSize(sw, sh)
-            if (newW != currentEncW || newH != currentEncH) {
-                ShareStateBus.update(true, "Terhubung (Terkunci)", "Orientasi berubah: ${newW}x${newH}")
-                sendHello(webSocket, sw, sh)
-                restartEncoder(sw, sh)
-            }
+            mainHandler.removeCallbacks(resizeRunnable)
+            mainHandler.postDelayed(resizeRunnable, 250)
         }
     }
 
@@ -216,8 +221,13 @@ class ScreenShareService : Service() {
         ShareStateBus.update(true, "Menghubungkan ke WeCHIP...", "Connect: $wsUrl")
 
         val projMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection = projMgr.getMediaProjection(resultCode, resultData)?.apply {
-            registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
+        mediaProjection = try {
+            projMgr.getMediaProjection(resultCode, resultData)?.apply {
+                registerCallback(projectionCallback, mainHandler)
+            }
+        } catch (t: Throwable) {
+            ShareStateBus.update(false, "MediaProjection gagal", "Error: ${t.message}")
+            null
         }
         if (mediaProjection == null) {
             ShareStateBus.update(false, "MediaProjection gagal", "Tidak bisa mendapatkan sesi layar")
@@ -228,11 +238,18 @@ class ScreenShareService : Service() {
         val req = Request.Builder().url(wsUrl).build()
         webSocket = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                val (sw, sh) = getPhysicalScreenSize()
-                sendHello(webSocket, sw, sh)
-                ShareStateBus.update(true, "Terhubung & Streaming", "WebSocket terhubung")
-                registerDisplayListener()
-                startEncoder(sw, sh)
+                mainHandler.post {
+                    try {
+                        val (sw, sh) = getPhysicalScreenSize()
+                        sendHello(webSocket, sw, sh)
+                        ShareStateBus.update(true, "Terhubung & Streaming", "WebSocket terhubung")
+                        registerDisplayListener()
+                        startOrResizeEncoder(sw, sh)
+                    } catch (t: Throwable) {
+                        ShareStateBus.update(false, "Encoder error", "Gagal memulai stream: ${t.message}")
+                        stopEverything()
+                    }
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -245,12 +262,12 @@ class ScreenShareService : Service() {
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 ShareStateBus.update(false, "Terputus ($reason)", "Sesi selesai: $reason")
-                stopEverything()
+                mainHandler.post { stopEverything() }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 ShareStateBus.update(false, "Koneksi gagal", "Error: ${t.message}")
-                stopEverything()
+                mainHandler.post { stopEverything() }
             }
         })
     }
@@ -275,6 +292,7 @@ class ScreenShareService : Service() {
     }
 
     private fun unregisterDisplayListener() {
+        mainHandler.removeCallbacks(resizeRunnable)
         if (!displayListenerRegistered) return
         val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         dm.unregisterDisplayListener(displayListener)
@@ -293,52 +311,69 @@ class ScreenShareService : Service() {
         return if (isLandscape) (high to low) else (low to high)
     }
 
-    private fun computeEncoderSize(srcW: Int, srcH: Int): Pair<Int, Int> {
-        val maxDim = 1600.0
+    private fun computeEncoderSize(srcW: Int, srcH: Int, maxDim: Double): Pair<Int, Int> {
         val scale = if (max(srcW, srcH) > maxDim) maxDim / max(srcW, srcH) else 1.0
         val w = (((srcW * scale) / 16.0).roundToInt() * 16).coerceAtLeast(320)
         val h = (((srcH * scale) / 16.0).roundToInt() * 16).coerceAtLeast(320)
         return w to h
     }
 
-    private fun restartEncoder(screenW: Int, screenH: Int) {
+    private fun startOrResizeEncoder(screenW: Int, screenH: Int) {
         stopEncoderOnly()
-        startEncoder(screenW, screenH)
-    }
-
-    private fun startEncoder(screenW: Int, screenH: Int) {
-        val (encW, encH) = computeEncoderSize(screenW, screenH)
-        currentEncW = encW
-        currentEncH = encH
         val density = resources.displayMetrics.densityDpi
+        val profiles = listOf(1440.0 to 2_200_000, 1280.0 to 1_600_000, 960.0 to 1_000_000)
+        var lastError: Throwable? = null
 
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 2_500_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        for ((maxDim, bitrate) in profiles) {
+            val (encW, encH) = computeEncoderSize(screenW, screenH, maxDim)
+            try {
+                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                }
+
+                val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val surface = codec.createInputSurface()
+                codec.start()
+
+                mediaCodec = codec
+                inputSurface = surface
+                activeMaxDim = maxDim
+                currentEncW = encW
+                currentEncH = encH
+
+                val vd = virtualDisplay
+                if (vd != null) {
+                    vd.resize(encW, encH, density)
+                    vd.surface = surface
+                } else {
+                    virtualDisplay = mediaProjection?.createVirtualDisplay(
+                        "WechipScreenShare",
+                        encW,
+                        encH,
+                        density,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                        surface,
+                        null,
+                        null
+                    )
+                }
+
+                encoding = true
+                encoderThread = Thread({ drainCodecLoop(codec) }, "WechipH264Drain").apply { start() }
+                ShareStateBus.update(true, "Terhubung & Streaming", "Resolusi stream: ${encW}x${encH}")
+                return
+            } catch (t: Throwable) {
+                lastError = t
+                stopEncoderOnly()
+            }
         }
 
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val surface = codec.createInputSurface()
-        codec.start()
-
-        mediaCodec = codec
-        inputSurface = surface
-        virtualDisplay = mediaProjection?.createVirtualDisplay(
-            "WechipScreenShare",
-            encW,
-            encH,
-            density,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            surface,
-            null,
-            null
-        )
-
-        encoding = true
-        encoderThread = Thread({ drainCodecLoop(codec) }, "WechipH264Drain").apply { start() }
+        ShareStateBus.update(false, "Encoder tidak kompatibel", "Error: ${lastError?.message}")
+        stopEverything()
     }
 
     private fun drainCodecLoop(codec: MediaCodec) {
@@ -366,9 +401,7 @@ class ScreenShareService : Service() {
                     }
                     codec.releaseOutputBuffer(outIdx, false)
                 }
-            } catch (_: IllegalStateException) {
-                break
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 break
             }
         }
@@ -386,11 +419,11 @@ class ScreenShareService : Service() {
             "error" -> {
                 val err = msg.optString("message", "Pairing ditolak")
                 ShareStateBus.update(false, err, err)
-                stopEverything()
+                mainHandler.post { stopEverything() }
             }
             "bye" -> {
                 ShareStateBus.update(false, "Diputuskan oleh portal", "Disconnect dari portal")
-                stopEverything()
+                mainHandler.post { stopEverything() }
             }
             "request_keyframe" -> {
                 try {
@@ -417,7 +450,7 @@ class ScreenShareService : Service() {
                 if (acc != null) {
                     acc.setClipboard(clipText, pasteNow)
                 } else {
-                    Handler(Looper.getMainLooper()).post {
+                    mainHandler.post {
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(android.content.ClipData.newPlainText("WeCHIP", clipText))
                     }
@@ -460,9 +493,6 @@ class ScreenShareService : Service() {
         } catch (_: InterruptedException) {}
         encoderThread = null
 
-        try { virtualDisplay?.release() } catch (_: Exception) {}
-        virtualDisplay = null
-
         try {
             mediaCodec?.stop()
             mediaCodec?.release()
@@ -478,6 +508,9 @@ class ScreenShareService : Service() {
     private fun stopCaptureOnly() {
         unregisterDisplayListener()
         stopEncoderOnly()
+
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
 
         try {
             mediaProjection?.unregisterCallback(projectionCallback)

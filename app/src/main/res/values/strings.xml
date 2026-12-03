@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">WeCHIP Screen Share</string>
+    <string name="accessibility_service_label">WeCHIP Remote Control</string>
+    <string name="accessibility_service_desc">Mengizinkan kontrol mouse, swipe, keyboard, dan tombol navigasi dari WeCHIP Portal.</string>
+</resources>

@@ -10,6 +10,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
@@ -22,6 +23,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.view.Display
 import android.view.Surface
 import androidx.core.app.NotificationCompat
 import okhttp3.OkHttpClient
@@ -34,6 +36,7 @@ import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 object ShareStateBus {
@@ -111,6 +114,25 @@ class ScreenShareService : Service() {
     @Volatile
     private var encoding = false
     private var encoderThread: Thread? = null
+    private var currentEncW = 0
+    private var currentEncH = 0
+    private var displayListenerRegistered = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY || mediaProjection == null || webSocket == null) return
+            val (sw, sh) = getPhysicalScreenSize()
+            val (newW, newH) = computeEncoderSize(sw, sh)
+            if (newW != currentEncW || newH != currentEncH) {
+                ShareStateBus.update(true, "Terhubung (Terkunci)", "Orientasi berubah: ${newW}x${newH}")
+                sendHello(webSocket, sw, sh)
+                restartEncoder(sw, sh)
+            }
+        }
+    }
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -207,16 +229,9 @@ class ScreenShareService : Service() {
         webSocket = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val (sw, sh) = getPhysicalScreenSize()
-                val hello = JSONObject().apply {
-                    put("type", "hello")
-                    put("name", Build.MODEL ?: "Android")
-                    put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
-                    put("width", sw)
-                    put("height", sh)
-                    put("rotation", 0)
-                }
-                webSocket.send(hello.toString())
+                sendHello(webSocket, sw, sh)
                 ShareStateBus.update(true, "Terhubung & Streaming", "WebSocket terhubung")
+                registerDisplayListener()
                 startEncoder(sw, sh)
             }
 
@@ -240,30 +255,66 @@ class ScreenShareService : Service() {
         })
     }
 
-    private fun getPhysicalScreenSize(): Pair<Int, Int> {
-        val acc = RemoteAccessibilityService.instance
-        if (acc != null) {
-            return acc.getScreenSize()
+    private fun sendHello(ws: WebSocket?, sw: Int, sh: Int) {
+        val hello = JSONObject().apply {
+            put("type", "hello")
+            put("name", Build.MODEL ?: "Android")
+            put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("width", sw)
+            put("height", sh)
+            put("rotation", 0)
         }
-        val metrics = resources.displayMetrics
-        return metrics.widthPixels to metrics.heightPixels
+        ws?.send(hello.toString())
+    }
+
+    private fun registerDisplayListener() {
+        if (displayListenerRegistered) return
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        dm.registerDisplayListener(displayListener, mainHandler)
+        displayListenerRegistered = true
+    }
+
+    private fun unregisterDisplayListener() {
+        if (!displayListenerRegistered) return
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        dm.unregisterDisplayListener(displayListener)
+        displayListenerRegistered = false
+    }
+
+    private fun getPhysicalScreenSize(): Pair<Int, Int> {
+        val raw = RemoteAccessibilityService.instance?.getScreenSize()
+            ?: (resources.displayMetrics.widthPixels to resources.displayMetrics.heightPixels)
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val rot = dm.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+        val isLandscape = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270 ||
+            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val low = min(raw.first, raw.second)
+        val high = max(raw.first, raw.second)
+        return if (isLandscape) (high to low) else (low to high)
     }
 
     private fun computeEncoderSize(srcW: Int, srcH: Int): Pair<Int, Int> {
-        val maxDim = 1280.0
+        val maxDim = 1600.0
         val scale = if (max(srcW, srcH) > maxDim) maxDim / max(srcW, srcH) else 1.0
         val w = (((srcW * scale) / 16.0).roundToInt() * 16).coerceAtLeast(320)
         val h = (((srcH * scale) / 16.0).roundToInt() * 16).coerceAtLeast(320)
         return w to h
     }
 
+    private fun restartEncoder(screenW: Int, screenH: Int) {
+        stopEncoderOnly()
+        startEncoder(screenW, screenH)
+    }
+
     private fun startEncoder(screenW: Int, screenH: Int) {
         val (encW, encH) = computeEncoderSize(screenW, screenH)
+        currentEncW = encW
+        currentEncH = encH
         val density = resources.displayMetrics.densityDpi
 
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 1_500_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, 2_500_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
         }
@@ -402,7 +453,7 @@ class ScreenShareService : Service() {
         stopEverything()
     }
 
-    private fun stopCaptureOnly() {
+    private fun stopEncoderOnly() {
         encoding = false
         try {
             encoderThread?.join(500)
@@ -420,6 +471,13 @@ class ScreenShareService : Service() {
 
         try { inputSurface?.release() } catch (_: Exception) {}
         inputSurface = null
+        currentEncW = 0
+        currentEncH = 0
+    }
+
+    private fun stopCaptureOnly() {
+        unregisterDisplayListener()
+        stopEncoderOnly()
 
         try {
             mediaProjection?.unregisterCallback(projectionCallback)

@@ -77,7 +77,7 @@ class MainActivity : AppCompatActivity(), ShareStateBus.Listener {
                 setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                 setPrompt("Arahkan ke QR Code di WeCHIP Portal")
                 setBeepEnabled(false)
-                setOrientationLocked(false)
+                setOrientationLocked(true)
             }
             qrLauncher.launch(opts)
         }

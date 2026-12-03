@@ -11,13 +11,28 @@ android {
         applicationId = "com.wechip.screenshare"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("ANDROID_KEYSTORE_PATH") ?: "release.p12"
+            storeFile = file(ksPath)
+            storeType = "PKCS12"
+            storePassword = System.getenv("ANDROID_KEYSTORE_PASS") ?: "wechip-release-2026"
+            keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "wechip"
+            keyPassword = System.getenv("ANDROID_KEYSTORE_PASS") ?: "wechip-release-2026"
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

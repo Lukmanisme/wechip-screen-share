@@ -67,6 +67,22 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
                 android:text="Buka Setelan Accessibility" />
+
+            <TextView
+                android:id="@+id/tvShizukuStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="Layar Mati (Shizuku): Belum Aktif"
+                android:textColor="#93A1C2"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btnShizuku"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Aktifkan / Izinkan Shizuku" />
         </LinearLayout>
 
         <Button

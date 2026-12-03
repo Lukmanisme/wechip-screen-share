@@ -7,8 +7,11 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.hardware.display.DisplayManager
@@ -33,6 +36,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import rikka.shizuku.Shizuku
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.min
@@ -118,6 +122,34 @@ class ScreenShareService : Service() {
     private var currentEncH = 0
     private var displayListenerRegistered = false
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var displayPowerService: IDisplayPowerService? = null
+    private var shizukuBound = false
+    private var isScreenOff = false
+
+    private val shizukuUserServiceArgs by lazy {
+        Shizuku.UserServiceArgs(
+            ComponentName(packageName, DisplayPowerUserService::class.java.name)
+        )
+            .tag("wechip_display_power")
+            .processNameSuffix("display_power")
+            .debuggable(false)
+            .daemon(false)
+            .version(1)
+    }
+
+    private val shizukuConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            displayPowerService = if (service != null) IDisplayPowerService.Stub.asInterface(service) else null
+            sendDisplayState()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            displayPowerService = null
+            shizukuBound = false
+            isScreenOff = false
+            sendDisplayState()
+        }
+    }
 
     private val resizeRunnable = Runnable {
         if (mediaProjection == null || webSocket == null) return@Runnable
@@ -241,7 +273,9 @@ class ScreenShareService : Service() {
                 mainHandler.post {
                     try {
                         val (sw, sh) = getPhysicalScreenSize()
+                        bindShizukuDisplayService()
                         sendHello(webSocket, sw, sh)
+                        sendDisplayState()
                         ShareStateBus.update(true, "Terhubung & Streaming", "WebSocket terhubung")
                         registerDisplayListener()
                         startOrResizeEncoder(sw, sh)
@@ -280,8 +314,86 @@ class ScreenShareService : Service() {
             put("width", sw)
             put("height", sh)
             put("rotation", 0)
+            put("shizuku_ready", isShizukuReady())
+            put("screen_off", isScreenOff)
         }
         ws?.send(hello.toString())
+    }
+
+    private fun isShizukuReady(): Boolean {
+        if (displayPowerService != null) return true
+        return try {
+            Shizuku.pingBinder() &&
+                !Shizuku.isPreV11() &&
+                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun bindShizukuDisplayService() {
+        try {
+            if (!Shizuku.pingBinder() || Shizuku.isPreV11()) return
+            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) return
+            if (!shizukuBound) {
+                shizukuBound = true
+                Shizuku.bindUserService(shizukuUserServiceArgs, shizukuConnection)
+            }
+        } catch (_: Throwable) {
+            shizukuBound = false
+        }
+    }
+
+    private fun unbindShizukuDisplayService() {
+        if (isScreenOff) {
+            try {
+                displayPowerService?.setScreenPower(true)
+            } catch (_: Throwable) {}
+            isScreenOff = false
+        }
+        if (shizukuBound) {
+            try {
+                Shizuku.unbindUserService(shizukuUserServiceArgs, shizukuConnection, true)
+            } catch (_: Throwable) {}
+            shizukuBound = false
+        }
+        displayPowerService = null
+    }
+
+    private fun sendDisplayState(errorMsg: String? = null) {
+        val payload = JSONObject().apply {
+            put("type", "display_state")
+            put("shizuku_ready", isShizukuReady())
+            put("screen_off", isScreenOff)
+            if (!errorMsg.isNullOrBlank()) {
+                put("error", errorMsg)
+            }
+        }
+        webSocket?.send(payload.toString())
+    }
+
+    private fun setPhoneScreenPower(on: Boolean) {
+        if (!isShizukuReady()) {
+            sendDisplayState("Shizuku belum aktif/diizinkan di HP")
+            return
+        }
+        val svc = displayPowerService
+        if (svc == null) {
+            bindShizukuDisplayService()
+            sendDisplayState("Menghubungkan layanan Shizuku, coba klik lagi...")
+            return
+        }
+        val ok = try {
+            svc.setScreenPower(on)
+        } catch (_: Throwable) {
+            false
+        }
+        if (ok) {
+            isScreenOff = !on
+            sendDisplayState()
+        } else {
+            sendDisplayState("Perangkat tidak mendukung matikan layar via Shizuku")
+        }
     }
 
     private fun registerDisplayListener() {
@@ -457,6 +569,7 @@ class ScreenShareService : Service() {
                 }
             }
             "clipboard_get" -> sendCurrentClipboard()
+            "set_screen_power" -> setPhoneScreenPower(msg.optBoolean("on", true))
         }
     }
 
@@ -520,6 +633,7 @@ class ScreenShareService : Service() {
     }
 
     private fun stopEverything() {
+        unbindShizukuDisplayService()
         stopCaptureOnly()
         try {
             webSocket?.close(1000, "closed")

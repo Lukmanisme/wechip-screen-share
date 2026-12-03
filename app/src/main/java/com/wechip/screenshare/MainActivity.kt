@@ -20,6 +20,7 @@ import androidx.core.content.ContextCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.wechip.screenshare.databinding.ActivityMainBinding
+import rikka.shizuku.Shizuku
 
 class MainActivity : AppCompatActivity(), ShareStateBus.Listener {
 
@@ -55,6 +56,18 @@ class MainActivity : AppCompatActivity(), ShareStateBus.Listener {
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    private val shizukuBinderListener = Shizuku.OnBinderReceivedListener {
+        runOnUiThread { refreshShizukuUi() }
+    }
+
+    private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
+        runOnUiThread { refreshShizukuUi() }
+    }
+
+    private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { _, _ ->
+        runOnUiThread { refreshShizukuUi() }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installCrashRecorder()
         super.onCreate(savedInstanceState)
@@ -73,6 +86,15 @@ class MainActivity : AppCompatActivity(), ShareStateBus.Listener {
         binding.btnAccessibility.setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
+
+        binding.btnShizuku.setOnClickListener {
+            handleShizukuAction()
+        }
+
+        Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
+        Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
+        Shizuku.addRequestPermissionResultListener(shizukuPermListener)
+        refreshShizukuUi()
 
         binding.btnScanQr.setOnClickListener {
             val opts = ScanOptions().apply {
@@ -129,6 +151,74 @@ class MainActivity : AppCompatActivity(), ShareStateBus.Listener {
     override fun onStart() {
         super.onStart()
         ShareStateBus.register(this)
+        refreshShizukuUi()
+    }
+
+    override fun onDestroy() {
+        Shizuku.removeBinderReceivedListener(shizukuBinderListener)
+        Shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
+        Shizuku.removeRequestPermissionResultListener(shizukuPermListener)
+        super.onDestroy()
+    }
+
+    private fun refreshShizukuUi() {
+        val alive = try {
+            Shizuku.pingBinder()
+        } catch (_: Throwable) {
+            false
+        }
+        if (!alive) {
+            binding.tvShizukuStatus.text = "Layar Mati (Shizuku): Belum Aktif (opsional)"
+            binding.tvShizukuStatus.setTextColor(0xFF93A1C2.toInt())
+            binding.btnShizuku.text = "Buka / Pasang Shizuku"
+            return
+        }
+        val granted = try {
+            !Shizuku.isPreV11() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+        if (granted) {
+            binding.tvShizukuStatus.text = "Layar Mati (Shizuku): Aktif ✓"
+            binding.tvShizukuStatus.setTextColor(0xFF86EFAC.toInt())
+            binding.btnShizuku.text = "Shizuku Sudah Siap"
+        } else {
+            binding.tvShizukuStatus.text = "Layar Mati (Shizuku): Perlu Izin"
+            binding.tvShizukuStatus.setTextColor(0xFFFCD34D.toInt())
+            binding.btnShizuku.text = "Izinkan Shizuku"
+        }
+    }
+
+    private fun handleShizukuAction() {
+        val alive = try {
+            Shizuku.pingBinder()
+        } catch (_: Throwable) {
+            false
+        }
+        if (alive) {
+            val granted = try {
+                !Shizuku.isPreV11() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+            } catch (_: Throwable) {
+                false
+            }
+            if (granted) {
+                Toast.makeText(this, "Shizuku sudah aktif & diizinkan", Toast.LENGTH_SHORT).show()
+                return
+            }
+            try {
+                Shizuku.requestPermission(1001)
+            } catch (t: Throwable) {
+                Toast.makeText(this, "Gagal minta izin Shizuku: ${t.message}", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        val launch = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+        if (launch != null) {
+            startActivity(launch)
+        } else {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")))
+        }
     }
 
     override fun onStop() {
